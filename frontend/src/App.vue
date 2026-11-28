@@ -4,8 +4,27 @@ import { ElConfigProvider, ElMessage, ElMessageBox } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import AppIcon from './AppIcon.vue'
 import TrafficChart from './TrafficChart.vue'
-import { request, RequestError, type Account, type CoreInfo, type Device, type Domain, type Node, type Notice, type Overview, type Process, type Session, type Settings, type Tunnel } from './api'
+import { request as apiRequest, RequestError, type Account, type CoreInfo, type Device, type Domain, type Node, type Notice, type Overview, type Process, type Session, type Settings, type Tunnel } from './api'
 
+const props = defineProps<{ loginMessage?: string }>()
+const emit = defineEmits<{ restart: [loginMessage?: string] }>()
+const lifetime = new AbortController()
+
+// The root replaces this entire view (including dialogs, caches and pending actions).
+function restart(loginMessage?: string) {
+  if (lifetime.signal.aborted) return
+  lifetime.abort()
+  ElMessageBox.close()
+  ElMessage.closeAll()
+  emit('restart', loginMessage)
+}
+async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  try { return await apiRequest<T>(lifetime.signal, path, method, body) }
+  catch (e) {
+    if (session.value?.authenticated && e instanceof RequestError && e.status === 401) restart('飞牛会话或平台授权已失效，请重新登录')
+    throw e
+  }
+}
 const AnnouncementList = defineAsyncComponent(() => import('./AnnouncementList.vue'))
 
 type Page = 'overview' | 'tunnels' | 'nodes' | 'domains' | 'processes' | 'settings'
@@ -72,7 +91,6 @@ let coreRefreshing = false
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
-let disposed = false
 
 function localDate(timestamp: number) { const date = new Date(timestamp); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}` }
 function noticeType(level: string): 'info' | 'warning' | 'error' | 'success' { return ['warning', 'error', 'success'].includes(level) ? level as 'warning' | 'error' | 'success' : 'info' }
@@ -86,7 +104,7 @@ function message(e: unknown) { return e instanceof Error ? e.message : String(e)
 async function act(key: string, fn: () => Promise<void>) {
   if (busy.value) return
   busy.value = key
-  try { await fn() } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(message(e)) } finally { busy.value = '' }
+  try { await fn() } catch (e) { if (!lifetime.signal.aborted && e !== 'cancel' && e !== 'close') ElMessage.error(message(e)) } finally { busy.value = '' }
 }
 function bytes(value = 0) {
   if (value <= 0) return '0 B'
@@ -96,7 +114,7 @@ function bytes(value = 0) {
 function state(v?: string) { return ({ running: '运行中', starting: '连接中', stopping: '停止中', stopped: '已停止', failed: '启动失败' } as Record<string, string>)[v ?? 'stopped'] ?? v }
 function isRunning(t: Tunnel) { return ['running', 'starting'].includes(processes.value[t.name]?.state ?? '') }
 function address(t: Tunnel) { return t.custom_domain ? `${t.type}://${t.custom_domain}` : `${t.node_address}:${t.remote_port}` }
-async function copy(value: string) { try { await navigator.clipboard.writeText(value); ElMessage.success('已复制') } catch { ElMessage.info('请选中文本手动复制') } }
+async function copy(value: string) { try { await navigator.clipboard.writeText(value); if (!lifetime.signal.aborted) ElMessage.success('已复制') } catch { if (!lifetime.signal.aborted) ElMessage.info('请选中文本手动复制') } }
 function verifyLink() {
   const raw = device.value?.verificationUriComplete || device.value?.verificationUri || 'https://dash.lolia.link/oauth/device'
   try { const u = new URL(raw); return u.protocol === 'https:' ? u.href : 'https://dash.lolia.link/oauth/device' } catch { return 'https://dash.lolia.link/oauth/device' }
@@ -105,6 +123,10 @@ async function init() {
   loading.value = true; error.value = ''
   try {
     const [s, cfg, c] = await Promise.all([request<Session>('/session'), request<Settings>('/settings'), request<CoreInfo>('/core/status')])
+    if (session.value?.authenticated && (!s.authenticated || session.value.user.uid !== s.user.uid || session.value.account?.id !== s.account?.id)) {
+      restart()
+      return
+    }
     session.value = s; settings.value = cfg; core.value = c
     if (s.authenticated) { await loadPage(); if (!core.value?.installed && !coreBusy.value && core.value?.state !== 'failed') void prepareCore() }
   } catch (e) { error.value = message(e) } finally { loading.value = false }
@@ -125,7 +147,7 @@ async function loadPage(forceNotices = false) {
     if (page.value === 'settings') { settings.value = await request<Settings>('/settings'); core.value = await request<CoreInfo>('/core/status') }
   } catch (e) { error.value = message(e) } finally { refreshing.value = false }
 }
-async function navigate(value: Page) { page.value = value; query.value = ''; while (refreshing.value && !disposed) await new Promise(resolve => setTimeout(resolve, 25)); if (!disposed) await loadPage() }
+async function navigate(value: Page) { page.value = value; query.value = ''; while (refreshing.value && !lifetime.signal.aborted) await new Promise(resolve => setTimeout(resolve, 25)); if (!lifetime.signal.aborted) await loadPage() }
 async function openLogs(t: Tunnel) { selectedLog.value = t.name; await navigate('processes') }
 async function beginLogin() {
   error.value = ''
@@ -134,17 +156,24 @@ async function beginLogin() {
     schedulePoll(device.value.interval)
   })
 }
-function schedulePoll(seconds: number) { clearTimeout(pollTimer); if (!disposed) pollTimer = setTimeout(poll, Math.max(5, seconds) * 1000) }
+function schedulePoll(seconds: number) { clearTimeout(pollTimer); if (!lifetime.signal.aborted) pollTimer = setTimeout(poll, Math.max(5, seconds) * 1000) }
 async function poll() {
-  if (disposed || !device.value || !remaining.value) { device.value = undefined; return }
+  if (lifetime.signal.aborted || !device.value || !remaining.value) { device.value = undefined; return }
   try {
     const result = await request<{ status: string; interval?: number }>('/auth/login/poll', 'POST')
-    if (result.status === 'authenticated') { device.value = undefined; ElMessage.success('账号绑定成功'); await init(); return }
+    if (result.status === 'authenticated') { restart(); ElMessage.success('账号绑定成功'); return }
     if (result.status === 'access_denied' || result.status === 'expired_token') { device.value = undefined; ElMessage.warning(result.status === 'access_denied' ? '你已拒绝授权' : '设备码已过期，请重新申请'); return }
     schedulePoll(result.interval ?? device.value.interval)
   } catch (e) { error.value = message(e); if (e instanceof RequestError && e.status >= 400 && e.status < 500) device.value = undefined; else schedulePoll((device.value?.interval ?? 5) + 5) }
 }
-async function logout() { await act('logout', async () => { await ElMessageBox.confirm('解绑后将停止当前账号在本机的全部隧道，并移除保存的授权。', '解绑账号', { type: 'warning', confirmButtonText: '解绑', cancelButtonText: '取消' }); const result = await request<{ warning: string }>('/auth/logout', 'POST'); if (result.warning) ElMessage.warning(result.warning); clearTimeout(pollTimer); device.value = undefined; info.value = undefined; tunnels.value = []; processes.value = {}; topNotices.value = []; topNoticeError.value = ''; lastTopRefresh.value = 0; page.value = 'overview'; await init() }) }
+async function logout() {
+  await act('logout', async () => {
+    await ElMessageBox.confirm('解绑后将停止当前账号在本机的全部隧道，并移除保存的授权。', '解绑账号', { type: 'warning', confirmButtonText: '解绑', cancelButtonText: '取消' })
+    const result = await request<{ warning: string }>('/auth/logout', 'POST')
+    restart()
+    if (result.warning) ElMessage.warning(result.warning)
+  })
+}
 async function bootChanged(value: string | number | boolean) { await act('boot', async () => { await request('/settings', 'PUT', { bootAutoStart: !!value }); settings.value = await request<Settings>('/settings') }) }
 async function toggleTunnel(t: Tunnel) { await act(t.name, async () => { const p = processes.value[t.name]; const running = p && ['starting', 'running'].includes(p.state); await request(`/tunnels/${t.name}/${running ? 'stop' : 'start'}`, 'POST'); await loadTunnels() }) }
 async function autoStart(t: Tunnel, value: string | number | boolean) { await act(`auto-${t.name}`, async () => { await request(`/tunnels/${t.name}/auto-start`, 'PUT', { enabled: !!value }); await loadTunnels() }) }
@@ -193,8 +222,8 @@ async function saveTunnel() { await act('saveTunnel', async () => {
 }) }
 const domainDialog = ref(false)
 const domainInput = ref('')
-async function addDomain() { await act('domain', async () => { if (!domainInput.value.trim()) throw new Error('请输入域名'); await request('/domains', 'POST', { domain: domainInput.value.trim() }); domainDialog.value = false; domainInput.value = ''; domainPage.value = 1; await loadPage(); ElMessage.success('域名已添加，请配置 DNS TXT 记录') }) }
-async function verifyDomain(d: Domain) { await act(`verify-${d.id}`, async () => { await request('/domains/verify', 'POST', { domain: d.domain }); await loadPage(); ElMessage.success('域名验证成功') }) }
+async function addDomain() { await act('domain', async () => { if (!domainInput.value.trim()) throw new Error('请输入域名'); await request('/domains', 'POST', { domain: domainInput.value.trim() }); domainDialog.value = false; domainInput.value = ''; domainPage.value = 1; await loadPage(); if (!lifetime.signal.aborted) ElMessage.success('域名已添加，请配置 DNS TXT 记录') }) }
+async function verifyDomain(d: Domain) { await act(`verify-${d.id}`, async () => { await request('/domains/verify', 'POST', { domain: d.domain }); await loadPage(); if (!lifetime.signal.aborted) ElMessage.success('域名验证成功') }) }
 async function removeDomain(d: Domain) { await act(`domain-${d.id}`, async () => { await ElMessageBox.confirm(`确定移除 ${d.domain}？正在被隧道使用的域名需要先解除关联。`, '移除域名', { confirmButtonText: '移除', cancelButtonText: '取消' }); await request(`/domains/${d.id}`, 'DELETE'); await loadPage() }) }
 async function prepareCore(update = false) {
   if (coreRequestBusy.value || coreBusy.value || !session.value?.authenticated) return
@@ -218,8 +247,14 @@ async function refreshCore() {
   } catch (e) { if (core.value) core.value.error = `无法获取内核状态：${message(e)}` }
   finally { coreRefreshing = false }
 }
-onMounted(async () => { clockTimer = setInterval(() => { now.value = Date.now() }, 1000); await init(); corePollTimer = setInterval(() => { if (session.value?.authenticated && !document.hidden && (coreBusy.value || !core.value?.installed)) void refreshCore() }, 2000); refreshTimer = setInterval(() => { if (session.value?.authenticated && !busy.value && !dialog.value && !document.hidden && (['tunnels', 'processes'].includes(page.value) || (page.value === 'overview' && Date.now() - lastOverviewRefresh.value >= 60000))) void loadPage() }, 5000) })
-onUnmounted(() => { disposed = true; clearTimeout(pollTimer); clearInterval(refreshTimer); clearInterval(clockTimer); clearInterval(corePollTimer) })
+onMounted(() => {
+  if (props.loginMessage === undefined) void init()
+  else { loading.value = false; error.value = props.loginMessage }
+  clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
+  corePollTimer = setInterval(() => { if (session.value?.authenticated && !document.hidden && (coreBusy.value || !core.value?.installed)) void refreshCore() }, 2000)
+  refreshTimer = setInterval(() => { if (session.value?.authenticated && !busy.value && !dialog.value && !document.hidden && (['tunnels', 'processes'].includes(page.value) || (page.value === 'overview' && Date.now() - lastOverviewRefresh.value >= 60000))) void loadPage() }, 5000)
+})
+onUnmounted(() => { lifetime.abort(); clearTimeout(pollTimer); clearInterval(refreshTimer); clearInterval(clockTimer); clearInterval(corePollTimer) })
 </script>
 
 <template>

@@ -1,12 +1,13 @@
 export const base = '/app/loliafrp/api/v1'
 export class RequestError extends Error { constructor(message: string, public status: number) { super(message) } }
-export async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function request<T>(signal: AbortSignal, path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch(base + path, {
-    method, credentials: 'same-origin',
+    method, signal, credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-LoliaFRP-Request': '1' },
     body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
   })
   const payload = await response.json().catch(() => null)
+  signal.throwIfAborted()
   if (!response.ok) throw new RequestError(payload?.error?.message ?? (response.status === 401 ? '飞牛会话或平台授权已失效，请重新登录' : `请求失败（${response.status}）`), response.status)
   return payload.data as T
 }

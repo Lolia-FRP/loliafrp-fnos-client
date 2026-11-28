@@ -33,7 +33,7 @@ case "${1:-}" in
     done
     kill -TERM "$pid" 2>/dev/null || true
     rm -f "$PID_FILE" "$SOCKET"
-    error 'LoliaFRP 启动失败，请检查应用数据目录 logs/manager.log。'
+    error '洛链映射启动失败，请检查应用数据目录 logs/manager.log。'
     exit 1
     ;;
   stop)

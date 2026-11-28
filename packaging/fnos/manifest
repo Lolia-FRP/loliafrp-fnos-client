@@ -1,7 +1,7 @@
 appname=loliafrp
-version=1.0.0-beta
-display_name=LoliaFRP 内网穿透
-desc=LoliaFRP 飞牛客户端 <br>官网：https://lolia.link
+version=1.0.1
+display_name=洛链映射
+desc=洛链映射是 LoliaFRP 内网穿透服务的飞牛客户端。<br>官网：https://lolia.link
 source=thirdparty
 platform=x86
 maintainer=unify-z

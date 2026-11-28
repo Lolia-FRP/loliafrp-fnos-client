@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $ROOT = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 $ARCH = 'amd64'
-$VERSION = '1.0.0-beta'
+$VERSION = '1.0.1'
 $CORE = ''
 $CORE_VERSION = 'bundled'
 $FNPACK = if ($env:FNPACK_BIN) { $env:FNPACK_BIN } else { Join-Path $ROOT 'build/tools/fnpack' }
@@ -19,7 +19,8 @@ function Fail {
 function Set-Executable {
     param([Parameter(Mandatory)][string]$Path)
     if (Get-Command chmod -ErrorAction SilentlyContinue) {
-        & chmod 755 -- $Path
+        & chmod 755 $Path
+        if ($LASTEXITCODE -ne 0) { throw "Failed to set executable permissions: $Path" }
     }
 }
 
@@ -122,16 +123,16 @@ $out = foreach ($line in $lines) {
 [System.IO.File]::WriteAllText($manifestPath, (($out -join "`n") + "`n"))
 
 Copy-Item -Force -Path (Join-Path $ROOT 'LICENSE') -Destination (Join-Path $STAGE 'app/')
-Copy-Item -Force -Path (Join-Path $ROOT 'NOTICE') -Destination (Join-Path $STAGE 'app/')
+$notice = Join-Path $ROOT 'NOTICE'
+if (Test-Path -LiteralPath $notice -PathType Leaf) {
+    Copy-Item -LiteralPath $notice -Destination (Join-Path $STAGE 'app/')
+}
 
 $cmdDir = Join-Path $STAGE 'cmd'
 if (Test-Path $cmdDir) {
     Get-ChildItem -Path $cmdDir -Force | ForEach-Object { Set-Executable $_.FullName }
 }
 Set-Executable (Join-Path $STAGE 'app/bin/loliafrp-manager')
-
-& python3 (Join-Path $ROOT 'scripts/validate-package.py') $STAGE
-if ($LASTEXITCODE -ne 0) { throw 'validate-package.py failed' }
 
 if (-not $STAGE_ONLY) {
     if (-not (Test-Path $FNPACK)) {

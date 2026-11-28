@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -105,5 +106,104 @@ func TestBootAutoStartRoundTripAndClear(t *testing.T) {
 	enabled, err = store.BootAutoStart(ctx, "1000")
 	if err != nil || enabled {
 		t.Fatalf("preference must be cleared, got %v %v", enabled, err)
+	}
+}
+
+func TestLegacyBindingMigration(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "database.sqlite")
+	vault, err := secrets.Open(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE accounts (owner_uid TEXT PRIMARY KEY, username TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, token_type TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	var sealed [4]string
+	for i, field := range []string{"access", "refresh", "token_type", "scope"} {
+		sealed[i], err = vault.Seal("legacy-"+field, aad("1000", field))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO accounts VALUES ('1000','same-name',?,?,?,?,1,'authenticated',0)`, sealed[0], sealed[1], sealed[2], sealed[3]); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(ctx, path, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := store.AccountID(ctx, "1000"); err != nil || id != 0 {
+		t.Fatalf("legacy ID = %d, %v; must be unknown", id, err)
+	}
+	if c, err := store.Credentials(ctx, "1000"); err != nil || c.AccessToken != "legacy-access" {
+		t.Fatalf("migration invalidated existing credentials: %v", err)
+	}
+	if err := store.ReplaceAccount(ctx, "1000", 42, "same-name", Credentials{AccessToken: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCredentials(ctx, "1000", "", Credentials{AccessToken: "refreshed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(ctx, path, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if id, err := store.AccountID(ctx, "1000"); err != nil || id != 42 {
+		t.Fatalf("bound ID after refresh and reopen = %d, %v; want 42", id, err)
+	}
+}
+
+func TestFailedAccountReplacementRollsBack(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vault, err := secrets.Open(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(ctx, filepath.Join(dir, "database.sqlite"), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	old := Credentials{AccessToken: "first"}
+	if err := store.ReplaceAccount(ctx, "1000", 1, "name", old); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAutoStart(ctx, "1000", "tunnel", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBootAutoStart(ctx, "1000", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`CREATE TRIGGER fail_binding BEFORE INSERT ON accounts BEGIN SELECT RAISE(ABORT, 'binding failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceAccount(ctx, "1000", 2, "other", Credentials{AccessToken: "second"}); err == nil {
+		t.Fatal("expected binding failure")
+	}
+	if id, err := store.AccountID(ctx, "1000"); err != nil || id != 1 {
+		t.Fatalf("original binding lost: id=%d, err=%v", id, err)
+	}
+	if c, err := store.Credentials(ctx, "1000"); err != nil || c != old {
+		t.Fatalf("original credentials lost: %v", err)
+	}
+	if prefs, err := store.Preferences(ctx, "1000"); err != nil || !prefs["tunnel"] {
+		t.Fatalf("original tunnel preference lost: %v, %v", prefs, err)
+	}
+	if boot, err := store.BootAutoStart(ctx, "1000"); err != nil || !boot {
+		t.Fatalf("original boot preference lost: %v, %v", boot, err)
 	}
 }

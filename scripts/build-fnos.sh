@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCH=amd64
-VERSION=1.0.0-beta
+VERSION=1.0.1
 CORE=""
 CORE_VERSION=bundled
 FNPACK="${FNPACK_BIN:-$ROOT/build/tools/fnpack}"

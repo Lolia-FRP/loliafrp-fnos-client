@@ -1,7 +1,7 @@
 {
   ".url": {
     "loliafrp.main": {
-      "title": "LoliaFRP",
+      "title": "洛链映射",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
       "protocol": "",

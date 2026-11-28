@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Route } from '@playwright/test'
 
 const name = '1234567890abcdef1234567890abcdef'
 const avatar = 'https://cdn.example.com/avatars/lolia.png'
@@ -7,6 +7,7 @@ const tunnel = { id: 12, name, type: 'tcp', node_id: 1, local_ip: '127.0.0.1', l
 
 async function mock(page: Page, initialAuth = true, admin = true, coreScenario: 'installed' | 'missing' | 'failure' = 'installed') {
   let authenticated = initialAuth
+  let currentAccount = account
   let running = false
   let auto = false
   let pollCount = 0
@@ -19,7 +20,8 @@ async function mock(page: Page, initialAuth = true, admin = true, coreScenario: 
     const req = route.request(); const path = new URL(req.url()).pathname.split('/api/v1')[1]; const method = req.method()
     if (method !== 'GET') mutations.push({ path, method, body: req.postDataJSON() })
     let data: unknown = {}
-    if (path === '/session') data = { authenticated, account, user: { uid: '1000', username: 'admin', isAdmin: admin } }
+    if (path === '/session') data = { authenticated, account: currentAccount, user: { uid: '1000', username: 'admin', isAdmin: admin } }
+    if (path === '/auth/logout') { authenticated = false; data = { warning: '' } }
     if (path === '/settings') data = { bootAutoStart: true, version: '1.0.0-beta', arch: 'amd64' }
     if (path === '/core/status' || path === '/core/setup') {
       if (path === '/core/setup') { setupCount++; corePolls = 0 }
@@ -35,7 +37,7 @@ async function mock(page: Page, initialAuth = true, admin = true, coreScenario: 
     if (path === '/announcements/top') data = { items: [{ id: 2, title: '节点维护通知', content: '今晚 23:00 起进行节点维护。\n现有连接可能短暂中断。', level: 'warning', action_label: '查看详情', action_url: 'https://docs.lolia.link' }] }
     if (path === '/auth/login') data = { userCode: 'ABCD-EFGH', verificationUri: 'https://dash.lolia.link/oauth/device', verificationUriComplete: 'https://dash.lolia.link/oauth/device?user_code=ABCD-EFGH', expiresIn: 600, interval: 5 }
     if (path === '/auth/login/poll') { pollCount++; if (pollCount === 1) data = { status: 'slow_down', interval: 10 }; else { authenticated = true; data = { status: 'authenticated' } } }
-    if (path === '/overview') data = { account, stats: { traffic_limit: account.traffic_limit, traffic_used: account.traffic_used, traffic_remaining: account.traffic_limit }, summary: { total_in: 1024, total_out: 2048, total_traffic: 3072 }, daily: { daily_stats: Array.from({ length: 7 }, (_, i) => ({ date: `2026-09-${24 + i}T00:00:00+08:00`, total_traffic: (i + 1) * 1024 })) }, announcements: { items: [{ id: 1, title: '欢迎使用 LoliaFRP', content: '今天也是适合连接的一天。', level: 'normal' }] }, warnings: {} }
+    if (path === '/overview') data = { account: currentAccount, stats: { traffic_limit: currentAccount.traffic_limit, traffic_used: currentAccount.traffic_used, traffic_remaining: currentAccount.traffic_limit }, summary: { total_in: 1024, total_out: 2048, total_traffic: 3072 }, daily: { daily_stats: Array.from({ length: 7 }, (_, i) => ({ date: `2026-09-${24 + i}T00:00:00+08:00`, total_traffic: (i + 1) * 1024 })) }, announcements: { items: [{ id: 1, title: '欢迎使用 LoliaFRP', content: '今天也是适合连接的一天。', level: 'normal' }] }, warnings: {} }
     if (path === '/tunnels' && method === 'GET') data = { items: [tunnel], preferences: { [name]: auto }, processes: { [name]: { name, state: running ? 'running' : 'stopped', pid: running ? 123 : 0, restarts: 0, logs: ['连接已建立'] } } }
     if (path === `/tunnels/${name}/start`) running = true
     if (path === `/tunnels/${name}/stop`) running = false
@@ -47,7 +49,7 @@ async function mock(page: Page, initialAuth = true, admin = true, coreScenario: 
     if (path === '/core/assets') data = { items: [{ id: 2, filename: 'frpc_linux_amd64.tar.gz', checksum: 'b'.repeat(64), available_sources: [{ source: 'direct', name: '官方源' }] }] }
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ data }) })
   })
-  return { mutations, polls: () => pollCount }
+  return { mutations, polls: () => pollCount, useAccount: (next: typeof account) => { currentAccount = next } }
 }
 
 test('device code login honors slow_down and completes', async ({ page }) => {
@@ -107,6 +109,70 @@ test('domain DNS record and process logs render as text', async ({ page }) => {
   await page.getByRole('button', { name: '日志', exact: true }).click()
   await expect(page.locator('.log-output')).toContainText('连接已建立')
 })
+
+test('rebind discards cached DNS records, page selection and an unfinished domain request', async ({ page }) => {
+  await page.clock.install()
+  const state = await mock(page)
+  const oldRecord = { id: 7, domain: 'previous.example', verification_subdomain: '_verify.previous.example', verification_token: 'previous-secret' }
+  let rebound = false
+  let hold = false
+  let oldRoute!: Route
+  await page.route('**/api/v1/domains?**', async route => {
+    if (rebound) return route.fulfill({ status: 503, json: { error: { message: '新账号域名暂不可用' } } })
+    if (hold) { oldRoute = route; return }
+    await route.fulfill({ json: { data: { domains: [oldRecord], total: 21 } } })
+  })
+  await page.goto('/app/loliafrp/')
+  const domains = page.getByRole('button', { name: '域名管理', exact: true })
+  await domains.click()
+  await page.locator('.el-table__expand-icon').click()
+  await expect(page.getByText('previous-secret', { exact: true })).toBeVisible()
+  hold = true
+  await page.locator('.el-pager').getByText('2', { exact: true }).click()
+  await expect.poll(() => !!oldRoute).toBe(true)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '解绑账号', exact: true }).click()
+  await page.getByRole('button', { name: '解绑', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '欢迎登录' })).toBeVisible()
+
+  rebound = true
+  state.useAccount({ ...account, id: 2, username: 'Second', email: 'second@example.com' })
+  await page.getByRole('button', { name: '从浏览器进行登录' }).click()
+  await expect(page.getByRole('button', { name: '复制设备码' })).toBeVisible()
+  const firstPoll = page.waitForResponse(response => response.url().endsWith('/auth/login/poll'))
+  await page.clock.fastForward(5100)
+  await (await firstPoll).finished()
+  await page.clock.runFor(50)
+  await page.clock.fastForward(10100)
+  await expect(page.getByRole('heading', { name: /，Second$/ })).toBeVisible()
+
+  const nextDomains = page.waitForRequest(req => new URL(req.url()).pathname.endsWith('/domains'))
+  await domains.click()
+  expect(new URL((await nextDomains).url()).searchParams.get('page')).toBe('1')
+  await expect(page.getByText('新账号域名暂不可用')).toBeVisible()
+  await oldRoute.fulfill({ json: { data: { domains: [{ ...oldRecord, domain: 'late.previous.example' }], total: 21 } } })
+  await expect(page.getByText('暂无域名')).toBeVisible()
+  await expect(page.locator('.el-table__expand-icon')).toHaveCount(0)
+  await expect(page.getByText(/previous\.example|previous-secret/)).toHaveCount(0)
+})
+
+test('an authenticated request returning 401 immediately hides private data and open dialogs', async ({ page }) => {
+  await mock(page)
+  await page.goto('/app/loliafrp/')
+  await page.getByRole('button', { name: '域名管理', exact: true }).click()
+  await page.locator('.el-table__expand-icon').click()
+  await expect(page.getByText('txt_value', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: /添加域名/ }).click()
+  const dialog = page.getByRole('dialog', { name: '添加域名' })
+  await dialog.getByPlaceholder('example.com').fill('private-draft.example')
+  await page.route('**/api/v1/domains', route => route.fulfill({ status: 401, json: { error: { message: 'expired' } } }))
+  await dialog.getByRole('button', { name: '添加', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '欢迎登录' })).toBeVisible()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByText('txt_value', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '域名管理' })).toHaveCount(0)
+})
+
 test('non-admin cannot see shared core installation controls', async ({ page }) => {
   const state = await mock(page, true, false)
   await page.goto('/app/loliafrp/')

@@ -1,14 +1,12 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"debug/elf"
 	"errors"
 	"fmt"
 	"github.com/BurntSushi/toml"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,17 +35,22 @@ type Runtime struct {
 	mu                            sync.Mutex
 	binaryMu                      sync.RWMutex
 	instances                     map[string]*instance
+	forgetting                    map[string]bool
 	root                          context.Context
 	temp, binary, fallback, cache string
 }
 
 func New(ctx context.Context, temp, binary, fallback, cache string) *Runtime {
-	return &Runtime{root: ctx, temp: temp, binary: binary, fallback: fallback, cache: cache, instances: map[string]*instance{}}
+	return &Runtime{root: ctx, temp: temp, binary: binary, fallback: fallback, cache: cache, instances: map[string]*instance{}, forgetting: map[string]bool{}}
 }
 
 var safeName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var errForgettingUser = errors.New("正在清理该用户的隧道，请稍后重试")
 
 func (r *Runtime) Binary() string {
+	if active, _ := r.releaseSlots(); active != "" {
+		return filepath.Join(active, "frpc")
+	}
 	if _, err := os.Stat(r.binary); err == nil {
 		return r.binary
 	}
@@ -115,6 +118,9 @@ func (r *Runtime) Start(uid, name string, data []byte) error {
 	defer r.binaryMu.RUnlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.forgetting[uid] {
+		return errForgettingUser
+	}
 	key := uid + ":" + name
 	if old := r.instances[key]; old != nil {
 		select {
@@ -152,6 +158,64 @@ func (r *Runtime) Start(uid, name string, data []byte) error {
 	go r.run(ctx, inst, binary, dir, secret)
 	return nil
 }
+
+const maxLogLine = 4096
+
+// Each stream keeps a bounded prefix and consumes the rest through the next newline.
+// Keep enough lookahead to redact even a token that crosses the visible boundary.
+type logWriter struct {
+	r       *Runtime
+	i       *instance
+	secrets []string
+	limit   int
+	line    []byte
+}
+
+func (w *logWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		part, rest, newline := bytes.Cut(p, []byte{'\n'})
+		w.line = append(w.line, part[:min(len(part), w.limit-len(w.line))]...)
+		if newline {
+			w.flush()
+		}
+		p = rest
+	}
+	return n, nil
+}
+
+func (w *logWriter) flush() {
+	raw := bytes.TrimSuffix(w.line, []byte{'\r'})
+	end := min(len(raw), maxLogLine)
+	// A token starting in the prefix but ending in lookahead must not be cut in half.
+	crosses := false
+	if len(raw) > maxLogLine {
+		for _, secret := range w.secrets {
+			start := max(0, maxLogLine-len(secret)+1)
+			if at := bytes.Index(raw[start:], []byte(secret)); at >= 0 && start+at < end {
+				end, crosses = start+at, true
+			}
+		}
+	}
+	line := string(raw[:end])
+	w.line = w.line[:0]
+	for _, secret := range w.secrets {
+		line = strings.ReplaceAll(line, secret, "[redacted]")
+	}
+	if crosses {
+		line += "[redacted]"
+	}
+	line = line[:min(maxLogLine, len(line))]
+	w.r.mu.Lock()
+	defer w.r.mu.Unlock()
+	logs := w.i.status.Logs
+	if len(logs) == 300 {
+		logs[0] = ""
+		logs = logs[1:]
+	}
+	w.i.status.Logs = append(logs, line)
+}
+
 func (r *Runtime) run(ctx context.Context, i *instance, binary, dir string, secrets []string) {
 	defer func() {
 		_ = os.RemoveAll(dir)
@@ -163,6 +227,10 @@ func (r *Runtime) run(ctx context.Context, i *instance, binary, dir string, secr
 		close(i.done)
 		r.mu.Unlock()
 	}()
+	limit := maxLogLine + 1 // Include a possible trailing CR.
+	for _, secret := range secrets {
+		limit = max(limit, maxLogLine+len(secret))
+	}
 	for attempt := 0; attempt < 5; attempt++ {
 		if ctx.Err() != nil {
 			return
@@ -172,17 +240,12 @@ func (r *Runtime) run(ctx context.Context, i *instance, binary, dir string, secr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 		// Do not pass fnOS API credentials or host-specific environment to the child.
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir, "LANG=C.UTF-8"}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			r.failed(i, err)
-			return
-		}
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
-			r.failed(i, err)
-			return
-		}
-		if err = cmd.Start(); err != nil {
+		stdout := &logWriter{r: r, i: i, secrets: secrets, limit: limit}
+		stderr := &logWriter{r: r, i: i, secrets: secrets, limit: limit}
+		cmd.Stdout, cmd.Stderr = stdout, stderr
+		// Wait drains both streams; a descendant holding a pipe open must not hang it.
+		cmd.WaitDelay = 8 * time.Second
+		if err := cmd.Start(); err != nil {
 			r.failed(i, err)
 			return
 		}
@@ -192,32 +255,16 @@ func (r *Runtime) run(ctx context.Context, i *instance, binary, dir string, secr
 		i.status.Restarts = attempt
 		i.status.Error = ""
 		r.mu.Unlock()
-		var readers sync.WaitGroup
-		readers.Add(2)
-		capture := func(reader io.Reader) {
-			defer readers.Done()
-			scan := bufio.NewScanner(reader)
-			scan.Buffer(make([]byte, 4096), 256<<10)
-			for scan.Scan() {
-				line := scan.Text()
-				for _, secret := range secrets {
-					line = strings.ReplaceAll(line, secret, "[redacted]")
-				}
-				if len(line) > 4096 {
-					line = line[:4096]
-				}
-				r.mu.Lock()
-				i.status.Logs = append(i.status.Logs, line)
-				if len(i.status.Logs) > 300 {
-					i.status.Logs = append([]string(nil), i.status.Logs[len(i.status.Logs)-300:]...)
-				}
-				r.mu.Unlock()
-			}
-		}
-		go capture(stdout)
-		go capture(stderr)
 		exited := make(chan error, 1)
-		go func() { exited <- cmd.Wait() }()
+		go func() {
+			err := cmd.Wait()
+			for _, stream := range [...]*logWriter{stdout, stderr} {
+				if len(stream.line) > 0 {
+					stream.flush()
+				}
+			}
+			exited <- err
+		}()
 		select {
 		case <-ctx.Done():
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
@@ -227,10 +274,8 @@ func (r *Runtime) run(ctx context.Context, i *instance, binary, dir string, secr
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 				<-exited
 			}
-			readers.Wait()
 			return
-		case err = <-exited:
-			readers.Wait()
+		case err := <-exited:
 			if err == nil {
 				err = errors.New("内核提前退出")
 			}
@@ -259,6 +304,19 @@ func (r *Runtime) failed(i *instance, err error) {
 	i.status.State = "failed"
 	i.status.Error = err.Error()
 }
+
+// stopLocked signals termination without discarding status or logs.
+func (i *instance) stopLocked() bool {
+	select {
+	case <-i.done:
+		return false
+	default:
+		i.status.State = "stopping"
+		i.cancel()
+		return true
+	}
+}
+
 func (r *Runtime) Stop(ctx context.Context, uid, name string) error {
 	r.mu.Lock()
 	i := r.instances[uid+":"+name]
@@ -266,14 +324,10 @@ func (r *Runtime) Stop(ctx context.Context, uid, name string) error {
 		r.mu.Unlock()
 		return nil
 	}
-	select {
-	case <-i.done:
+	if !i.stopLocked() {
 		r.mu.Unlock()
 		return nil
-	default:
 	}
-	i.status.State = "stopping"
-	i.cancel()
 	r.mu.Unlock()
 	select {
 	case <-ctx.Done():
@@ -290,6 +344,52 @@ func (r *Runtime) StopUser(ctx context.Context, uid string) error {
 	}
 	return nil
 }
+
+// ForgetUser retires the old binding's processes, logs, configuration and TLS keys.
+// Ordinary stops keep their history and persistent certificates for the next start.
+func (r *Runtime) ForgetUser(ctx context.Context, uid string) error {
+	if !safeName.MatchString(uid) {
+		return errors.New("invalid process identifier")
+	}
+	prefix := uid + ":"
+	r.mu.Lock()
+	if r.forgetting[uid] {
+		r.mu.Unlock()
+		return errForgettingUser
+	}
+	r.forgetting[uid] = true
+	var active []*instance
+	for key, i := range r.instances {
+		if strings.HasPrefix(key, prefix) && i.stopLocked() {
+			active = append(active, i)
+		}
+	}
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.forgetting, uid)
+		r.mu.Unlock()
+	}()
+	for _, i := range active {
+		select {
+		case <-i.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := errors.Join(os.RemoveAll(filepath.Join(r.temp, "runtime", uid)), os.RemoveAll(filepath.Join(r.cache, uid))); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	for key := range r.instances {
+		if strings.HasPrefix(key, prefix) {
+			delete(r.instances, key)
+		}
+	}
+	r.mu.Unlock()
+	return nil
+}
+
 func (r *Runtime) StopAll(ctx context.Context) {
 	r.mu.Lock()
 	items := []string{}

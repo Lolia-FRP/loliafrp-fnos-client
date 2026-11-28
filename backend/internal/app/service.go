@@ -31,13 +31,21 @@ type pending struct {
 	Device        oauth.Device
 	Expires, Next time.Time
 }
+// A binding change must drain all work for the old account. Ordinary reads
+// share that barrier; only mutations and credential refreshes need ordering.
+type accountLocks struct {
+	binding sync.RWMutex
+	mutate  sync.Mutex
+	token   sync.Mutex
+}
+
 type Service struct {
 	opts      Options
 	api       *api.Client
 	store     *repository.Store
 	core      *core.Runtime
 	mu        sync.Mutex
-	locks     map[string]*sync.Mutex
+	locks     map[string]*accountLocks
 	pending   map[string]*pending
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -71,7 +79,7 @@ func New(ctx context.Context, o Options) (*Service, error) {
 	if o.Dev && o.CoreBinary != "" {
 		fallback = o.CoreBinary
 	}
-	s := &Service{opts: o, api: client, store: store, ctx: serviceCtx, cancel: cancel, locks: map[string]*sync.Mutex{}, pending: map[string]*pending{}}
+	s := &Service{opts: o, api: client, store: store, ctx: serviceCtx, cancel: cancel, locks: map[string]*accountLocks{}, pending: map[string]*pending{}}
 	s.core = core.New(serviceCtx, o.TempDir, filepath.Join(o.DataDir, "core", "frpc"), fallback, filepath.Join(o.DataDir, "certificates"))
 	s.coreState = CoreStatus{Info: s.core.Info(), State: "missing"}
 	if s.coreState.Installed {
@@ -91,11 +99,11 @@ func (s *Service) Close() error {
 	s.workers.Wait()
 	return s.store.Close()
 }
-func (s *Service) lock(uid string) *sync.Mutex {
+func (s *Service) lock(uid string) *accountLocks {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.locks[uid] == nil {
-		s.locks[uid] = &sync.Mutex{}
+		s.locks[uid] = &accountLocks{}
 	}
 	return s.locks[uid]
 }
@@ -144,16 +152,28 @@ func decode(w http.ResponseWriter, r *http.Request, out any) error {
 	}
 	return nil
 }
-func (s *Service) route(fn func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+func (s *Service) route(fn func(http.ResponseWriter, *http.Request, string), bindingChange bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid := fnos.Current(r.Context()).UID
 		lock := s.lock(uid)
-		lock.Lock()
-		defer lock.Unlock()
+		if bindingChange {
+			lock.binding.Lock()
+			defer lock.binding.Unlock()
+		} else {
+			lock.binding.RLock()
+			defer lock.binding.RUnlock()
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				lock.mutate.Lock()
+				defer lock.mutate.Unlock()
+			}
+		}
 		fn(w, r, uid)
 	}
 }
 func (s *Service) token(ctx context.Context, uid string) (string, error) {
+	lock := s.lock(uid)
+	lock.token.Lock()
+	defer lock.token.Unlock()
 	c, err := s.store.Credentials(ctx, uid)
 	if err != nil {
 		return "", err
@@ -177,17 +197,23 @@ func (s *Service) token(ctx context.Context, uid string) (string, error) {
 	return t.Access, nil
 }
 func (s *Service) save(ctx context.Context, uid, name string, t oauth.Token) error {
-	return s.store.SaveCredentials(ctx, uid, name, repository.Credentials{AccessToken: t.Access, RefreshToken: t.Refresh, TokenType: t.Type, Scope: t.Scope, ExpiresAt: time.Now().Unix() + int64(t.ExpiresIn)})
+	return s.store.SaveCredentials(ctx, uid, name, credentialsFromToken(t))
+}
+func credentialsFromToken(t oauth.Token) repository.Credentials {
+	return repository.Credentials{AccessToken: t.Access, RefreshToken: t.Refresh, TokenType: t.Type, Scope: t.Scope, ExpiresAt: time.Now().Unix() + int64(t.ExpiresIn)}
 }
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	add := func(method, path string, fn func(http.ResponseWriter, *http.Request, string)) {
-		mux.HandleFunc(method+" "+Prefix+"/api/v1"+path, s.route(fn))
+		mux.HandleFunc(method+" "+Prefix+"/api/v1"+path, s.route(fn, false))
+	}
+	auth := func(path string, fn func(http.ResponseWriter, *http.Request, string)) {
+		mux.HandleFunc("POST "+Prefix+"/api/v1/auth/"+path, s.route(fn, true))
 	}
 	add("GET", "/session", s.session)
-	add("POST", "/auth/login", s.login)
-	add("POST", "/auth/login/poll", s.poll)
-	add("POST", "/auth/logout", s.logout)
+	auth("login", s.login)
+	auth("login/poll", s.poll)
+	auth("logout", s.logout)
 	add("GET", "/settings", s.settings)
 	add("PUT", "/settings", s.updateSettings)
 	add("GET", "/overview", s.overview)
@@ -240,20 +266,29 @@ func (s *Service) Handler() http.Handler {
 	})
 	return fnos.Middleware(s.opts.Dev, guard)
 }
-func (s *Service) session(w http.ResponseWriter, r *http.Request, uid string) {
-	token, err := s.token(r.Context(), uid)
+func (s *Service) boundUser(ctx context.Context, uid string) (api.User, string, error) {
+	token, err := s.token(ctx, uid)
 	var expired *oauth.Error
 	if errors.Is(err, repository.ErrNotFound) || (errors.As(err, &expired) && (expired.Code == "invalid_grant" || expired.Code == "invalid_client")) {
-		write(w, map[string]any{"user": fnos.Current(r.Context()), "authenticated": false})
-		return
+		return api.User{}, "", repository.ErrNotFound
 	}
 	if err != nil {
-		problem(w, err)
-		return
+		return api.User{}, "", err
 	}
-	u, err := s.api.User(r.Context(), token)
+	u, err := s.api.User(ctx, token)
 	var upstream *api.Error
-	if errors.As(err, &upstream) && upstream.Status == 401 {
+	if errors.As(err, &upstream) && upstream.Status == http.StatusUnauthorized {
+		return api.User{}, "", repository.ErrNotFound
+	}
+	if err == nil {
+		err = s.store.RememberAccountID(ctx, uid, u.ID)
+	}
+	return u, token, err
+}
+
+func (s *Service) session(w http.ResponseWriter, r *http.Request, uid string) {
+	u, token, err := s.boundUser(r.Context(), uid)
+	if errors.Is(err, repository.ErrNotFound) {
 		write(w, map[string]any{"user": fnos.Current(r.Context()), "authenticated": false})
 		return
 	}
@@ -281,6 +316,20 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request, uid string) {
 	}
 	write(w, map[string]any{"userCode": p.Device.UserCode, "verificationUri": p.Device.VerificationURI, "verificationUriComplete": p.Device.VerificationComplete, "interval": p.Device.Interval, "expiresIn": max(0, int(time.Until(p.Expires).Seconds()))})
 }
+// A legacy binding has no stable ID yet. Only its own stored credentials
+// can prove that it belongs to the account in the new device grant.
+func (s *Service) previousAccountID(ctx context.Context, uid string) (int, error) {
+	id, err := s.store.AccountID(ctx, uid)
+	if err != nil || id != 0 {
+		return id, err
+	}
+	u, _, err := s.boundUser(ctx, uid)
+	if errors.Is(err, repository.ErrNotFound) {
+		return 0, nil
+	}
+	return u.ID, err
+}
+
 func (s *Service) poll(w http.ResponseWriter, r *http.Request, uid string) {
 	s.mu.Lock()
 	p := s.pending[uid]
@@ -325,31 +374,41 @@ func (s *Service) poll(w http.ResponseWriter, r *http.Request, uid string) {
 		problem(w, err)
 		return
 	}
-	u, err := s.api.User(r.Context(), t.Access)
-	if err != nil {
-		clear()
-		problem(w, err)
-		return
-	}
-	if err = s.core.StopUser(r.Context(), uid); err != nil {
-		problem(w, err)
-		return
-	}
-	if err = s.store.DeleteAccount(r.Context(), uid); err != nil {
-		problem(w, err)
-		return
-	}
-	if err = s.save(r.Context(), uid, u.Username, t); err != nil {
-		problem(w, err)
-		return
-	}
+	// The device code has been redeemed even if the local binding fails.
 	clear()
+	ctx := r.Context()
+	u, err := s.api.User(ctx, t.Access)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	if u.ID <= 0 {
+		problem(w, errors.New("上游账号缺少有效 ID"))
+		return
+	}
+	previousID, err := s.previousAccountID(ctx, uid)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	if previousID == u.ID {
+		err = s.save(ctx, uid, u.Username, t)
+	} else {
+		s.cancelCoreSetup(uid)
+		if err = s.core.ForgetUser(ctx, uid); err == nil {
+			err = s.store.ReplaceAccount(ctx, uid, u.ID, u.Username, credentialsFromToken(t))
+		}
+	}
+	if err != nil {
+		problem(w, err)
+		return
+	}
 	s.ensureCore(uid, t.Access, true, false)
 	write(w, map[string]string{"status": "authenticated"})
 }
 func (s *Service) logout(w http.ResponseWriter, r *http.Request, uid string) {
 	s.cancelCoreSetup(uid)
-	if err := s.core.StopUser(r.Context(), uid); err != nil {
+	if err := s.core.ForgetUser(r.Context(), uid); err != nil {
 		problem(w, err)
 		return
 	}
@@ -357,6 +416,10 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request, uid string) {
 	delete(s.pending, uid)
 	s.mu.Unlock()
 	c, _ := s.store.Credentials(r.Context(), uid)
+	if err := s.store.DeleteAccount(r.Context(), uid); err != nil {
+		problem(w, err)
+		return
+	}
 	warning := ""
 	client := s.oauth()
 	for _, item := range [][2]string{{c.RefreshToken, "refresh_token"}, {c.AccessToken, "access_token"}} {
@@ -365,10 +428,6 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request, uid string) {
 				warning = "本地账号已移除；远程撤销失败，可在 LoliaFRP 控制台撤销授权"
 			}
 		}
-	}
-	if err := s.store.DeleteAccount(r.Context(), uid); err != nil {
-		problem(w, err)
-		return
 	}
 	write(w, map[string]string{"warning": warning})
 }
@@ -754,24 +813,45 @@ func (s *Service) install(w http.ResponseWriter, r *http.Request, uid string) {
 	write(w, s.core.Info())
 }
 func (s *Service) restore() {
-	prefs, err := s.store.AutoStartAccounts(s.ctx)
+	uids, err := s.store.BootAutoStartUIDs(s.ctx)
 	if err != nil {
+		slog.Warn("读取自启账号失败", "error", err)
 		return
 	}
-	for uid, names := range prefs {
+	for _, uid := range uids {
 		lock := s.lock(uid)
-		lock.Lock()
-		enabled, _ := s.store.BootAutoStart(s.ctx, uid)
-		if enabled {
-			for _, n := range names {
-				if s.ctx.Err() != nil {
-					break
-				}
-				if err := s.startTunnel(s.ctx, uid, n); err != nil {
-					slog.Warn("自动恢复隧道失败", "uid", uid, "tunnel", n, "error", err)
-				}
+		lock.binding.RLock()
+		lock.mutate.Lock()
+		s.restoreUser(uid)
+		lock.mutate.Unlock()
+		lock.binding.RUnlock()
+	}
+}
+
+// Caller holds the binding and mutation locks. Read the preferences here, not
+// when listing candidate users: this UID may have rebound in the meantime.
+func (s *Service) restoreUser(uid string) {
+	enabled, err := s.store.BootAutoStart(s.ctx, uid)
+	if err != nil {
+		slog.Warn("读取应用自启设置失败", "uid", uid, "error", err)
+		return
+	}
+	if !enabled {
+		return
+	}
+	prefs, err := s.store.Preferences(s.ctx, uid)
+	if err != nil {
+		slog.Warn("读取隧道自启设置失败", "uid", uid, "error", err)
+		return
+	}
+	for name, autoStart := range prefs {
+		if s.ctx.Err() != nil {
+			return
+		}
+		if autoStart {
+			if err := s.startTunnel(s.ctx, uid, name); err != nil {
+				slog.Warn("自动恢复隧道失败", "uid", uid, "tunnel", name, "error", err)
 			}
 		}
-		lock.Unlock()
 	}
 }

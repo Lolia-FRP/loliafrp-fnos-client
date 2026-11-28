@@ -49,6 +49,31 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+// The managed binary is either a legacy executable or a relative symlink into
+// one of two private release slots. Never use a tag or an arbitrary symlink
+// target as a path to clean up.
+func (r *Runtime) releaseSlots() (active, next string) {
+	a, b := r.binary+".slot-a", r.binary+".slot-b"
+	target, _ := os.Readlink(r.binary)
+	switch target {
+	case filepath.Join(filepath.Base(a), "frpc"):
+		return a, b
+	case filepath.Join(filepath.Base(b), "frpc"):
+		return b, a
+	default:
+		return "", a
+	}
+}
+
+func syncPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
 func (r *Runtime) Info() Info {
 	r.binaryMu.RLock()
 	defer r.binaryMu.RUnlock()
@@ -100,11 +125,24 @@ func (r *Runtime) InstallWithProgress(ctx context.Context, d Download, report fu
 		if err := os.MkdirAll(filepath.Dir(r.binary), 0o700); err != nil {
 			return err
 		}
-		archive, err := os.CreateTemp(filepath.Dir(r.binary), "download-*")
+		active, stage := r.releaseSlots()
+		// Also reclaim the inactive slot left by an interrupted installation.
+		if err := os.RemoveAll(stage); err != nil {
+			return err
+		}
+		if err := os.Mkdir(stage, 0o700); err != nil {
+			return err
+		}
+		published := false
+		defer func() {
+			if !published {
+				_ = os.RemoveAll(stage)
+			}
+		}()
+		archive, err := os.CreateTemp(stage, "download-*")
 		if err != nil {
 			return err
 		}
-		defer os.Remove(archive.Name())
 		defer archive.Close()
 		req, err := http.NewRequestWithContext(ctx, "GET", d.URL, nil)
 		if err != nil {
@@ -151,13 +189,15 @@ func (r *Runtime) InstallWithProgress(ctx context.Context, d Download, report fu
 		if _, err = archive.Seek(0, 0); err != nil {
 			return err
 		}
-		candidate, err := os.CreateTemp(filepath.Dir(r.binary), "frpc-*")
+		candidate, err := os.OpenFile(filepath.Join(stage, "frpc"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
 		if err != nil {
 			return err
 		}
-		defer os.Remove(candidate.Name())
 		defer candidate.Close()
 		if err = extract(archive, d.Filename, candidate); err != nil {
+			return err
+		}
+		if err = os.Remove(archive.Name()); err != nil {
 			return err
 		}
 		if err = candidate.Sync(); err != nil {
@@ -169,16 +209,40 @@ func (r *Runtime) InstallWithProgress(ctx context.Context, d Download, report fu
 		if err = ValidateBinary(candidate.Name()); err != nil {
 			return err
 		}
-		if err = os.Chmod(candidate.Name(), 0o700); err != nil {
+		if err = os.WriteFile(candidate.Name()+".version", []byte(d.Tag), 0o600); err != nil {
+			return err
+		}
+		if err = syncPath(candidate.Name() + ".version"); err != nil {
+			return err
+		}
+		// Build the link in the staging directory; its relative target resolves
+		// from the parent directory once Rename commits the complete release.
+		link := filepath.Join(stage, "activate")
+		if err = os.Symlink(filepath.Join(filepath.Base(stage), "frpc"), link); err != nil {
+			return err
+		}
+		if err = syncPath(stage); err != nil {
 			return err
 		}
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = os.Rename(candidate.Name(), r.binary); err != nil {
+		if err = os.Rename(link, r.binary); err != nil {
 			return err
 		}
-		return os.WriteFile(r.binary+".version", []byte(d.Tag), 0o600)
+		published = true
+		// Rename is the commit point. If persisting that directory entry fails,
+		// keep the previous slot intact instead of reporting a failed update or
+		// unlinking a release the filesystem might recover after a power loss.
+		if syncPath(filepath.Dir(r.binary)) != nil {
+			return nil
+		}
+		if active != "" {
+			_ = os.RemoveAll(active)
+		} else {
+			_ = os.Remove(r.binary + ".version")
+		}
+		return nil
 	})
 }
 func extract(archive *os.File, name string, out io.Writer) error {

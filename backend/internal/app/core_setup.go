@@ -30,6 +30,7 @@ type CoreStatus struct {
 type coreTask struct {
 	uid    string
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type coreRelease struct {
@@ -60,7 +61,7 @@ func (s *Service) ensureCore(uid, token string, retry, update bool) CoreStatus {
 		return s.coreState
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
-	task := &coreTask{uid: uid, cancel: cancel}
+	task := &coreTask{uid: uid, cancel: cancel, done: make(chan struct{})}
 	s.coreTask = task
 	s.coreState = CoreStatus{Info: s.coreState.Info, State: "checking"}
 	s.workers.Add(1)
@@ -81,6 +82,7 @@ func (s *Service) ensureCore(uid, token string, retry, update bool) CoreStatus {
 			s.coreState.Error = ""
 		}
 		s.coreTask = nil
+		close(task.done) // Release binding changes before restore acquires an account lock.
 		s.coreMu.Unlock()
 		if err == nil && !update && s.ctx.Err() == nil {
 			s.restore()
@@ -123,10 +125,14 @@ func (s *Service) updateCore(w http.ResponseWriter, r *http.Request, uid string)
 
 func (s *Service) cancelCoreSetup(uid string) {
 	s.coreMu.Lock()
-	defer s.coreMu.Unlock()
-	if task := s.coreTask; task != nil && task.uid == uid && task.cancel != nil {
-		task.cancel()
+	task := s.coreTask
+	if task == nil || task.uid != uid || task.cancel == nil {
+		s.coreMu.Unlock()
+		return
 	}
+	task.cancel()
+	s.coreMu.Unlock()
+	<-task.done
 }
 
 func isCoreRelease(r coreRelease) bool {

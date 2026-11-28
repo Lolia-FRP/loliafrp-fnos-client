@@ -41,7 +41,7 @@ func Open(ctx context.Context, path string, vault *secrets.Vault) (*Store, error
 	db.SetMaxOpenConns(1)
 	for _, q := range []string{
 		`PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`,
-		`CREATE TABLE IF NOT EXISTS accounts (owner_uid TEXT PRIMARY KEY, username TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, token_type TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS accounts (owner_uid TEXT PRIMARY KEY, upstream_id INTEGER NOT NULL DEFAULT 0, username TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, token_type TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS tunnel_preferences (owner_uid TEXT NOT NULL, tunnel_id TEXT NOT NULL, auto_start INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner_uid,tunnel_id))`,
 		`CREATE TABLE IF NOT EXISTS app_preferences (owner_uid TEXT PRIMARY KEY, boot_auto_start INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)`,
 	} {
@@ -50,13 +50,51 @@ func Open(ctx context.Context, path string, vault *secrets.Vault) (*Store, error
 			return nil, err
 		}
 	}
+	// An old username is not proof of identity. Keep its credentials usable,
+	// but leave the ID unknown until the old token's owner is verified.
+	var hasID bool
+	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='upstream_id')`).Scan(&hasID)
+	if err == nil && !hasID {
+		_, err = db.ExecContext(ctx, `ALTER TABLE accounts ADD COLUMN upstream_id INTEGER NOT NULL DEFAULT 0`)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db, vault: vault}, nil
 }
 
 func (s *Store) Close() error      { return s.db.Close() }
 func aad(uid, field string) []byte { return []byte("loliafrp:v1:" + uid + ":" + field) }
 
+// AccountID returns zero for both an unbound UID and a pre-migration identity.
+func (s *Store) AccountID(ctx context.Context, uid string) (int, error) {
+	var id int
+	err := s.db.QueryRowContext(ctx, `SELECT upstream_id FROM accounts WHERE owner_uid=?`, uid).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+// RememberAccountID fills an unknown legacy ID, never overwriting a known one.
+func (s *Store) RememberAccountID(ctx context.Context, uid string, id int) error {
+	if id <= 0 {
+		return errors.New("上游账号缺少有效 ID")
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET upstream_id=? WHERE owner_uid=? AND upstream_id=0`, id, uid)
+	return err
+}
+
 func (s *Store) SaveCredentials(ctx context.Context, uid, username string, credentials Credentials) error {
+	return s.saveCredentials(ctx, s.db, uid, username, 0, credentials)
+}
+
+type executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *Store) saveCredentials(ctx context.Context, dest executor, uid, username string, upstreamID int, credentials Credentials) error {
 	access, err := s.vault.Seal(credentials.AccessToken, aad(uid, "access"))
 	if err != nil {
 		return err
@@ -73,7 +111,8 @@ func (s *Store) SaveCredentials(ctx context.Context, uid, username string, crede
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts(owner_uid,username,access_token,refresh_token,token_type,scope,expires_at,state,updated_at) VALUES(?,?,?,?,?,?,?,'authenticated',?) ON CONFLICT(owner_uid) DO UPDATE SET username=CASE WHEN excluded.username='' THEN accounts.username ELSE excluded.username END,access_token=excluded.access_token,refresh_token=excluded.refresh_token,token_type=excluded.token_type,scope=excluded.scope,expires_at=excluded.expires_at,state='authenticated',updated_at=excluded.updated_at`, uid, username, access, refresh, tokenType, scope, credentials.ExpiresAt, time.Now().Unix())
+	// Refresh and same-account authorization must not replace the binding ID.
+	_, err = dest.ExecContext(ctx, `INSERT INTO accounts(owner_uid,upstream_id,username,access_token,refresh_token,token_type,scope,expires_at,state,updated_at) VALUES(?,?,?,?,?,?,?,?,'authenticated',?) ON CONFLICT(owner_uid) DO UPDATE SET username=CASE WHEN excluded.username='' THEN accounts.username ELSE excluded.username END,access_token=excluded.access_token,refresh_token=excluded.refresh_token,token_type=excluded.token_type,scope=excluded.scope,expires_at=excluded.expires_at,state='authenticated',updated_at=excluded.updated_at`, uid, upstreamID, username, access, refresh, tokenType, scope, credentials.ExpiresAt, time.Now().Unix())
 	return err
 }
 
@@ -112,22 +151,47 @@ func (s *Store) Credentials(ctx context.Context, uid string) (Credentials, error
 	return credentials, nil
 }
 
+// ReplaceAccount installs a new binding and clears the old account's preferences
+// in the same commit. Call SaveCredentials instead for a known matching ID.
+func (s *Store) ReplaceAccount(ctx context.Context, uid string, upstreamID int, username string, credentials Credentials) error {
+	if upstreamID <= 0 {
+		return errors.New("上游账号缺少有效 ID")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := deleteAccount(ctx, tx, uid); err != nil {
+		return err
+	}
+	if err := s.saveCredentials(ctx, tx, uid, username, upstreamID, credentials); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) DeleteAccount(ctx context.Context, uid string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM tunnel_preferences WHERE owner_uid=?`, uid); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM app_preferences WHERE owner_uid=?`, uid); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM accounts WHERE owner_uid=?`, uid); err != nil {
+	if err := deleteAccount(ctx, tx, uid); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func deleteAccount(ctx context.Context, tx *sql.Tx, uid string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tunnel_preferences WHERE owner_uid=?`, uid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_preferences WHERE owner_uid=?`, uid); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM accounts WHERE owner_uid=?`, uid)
+	return err
 }
 
 func (s *Store) SetAutoStart(ctx context.Context, uid, tunnel string, value bool) error {
@@ -149,23 +213,6 @@ func (s *Store) Preferences(ctx context.Context, uid string) (map[string]bool, e
 			return nil, err
 		}
 		out[id] = value
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) AutoStartAccounts(ctx context.Context) (map[string][]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT owner_uid,tunnel_id FROM tunnel_preferences WHERE auto_start=1`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string][]string{}
-	for rows.Next() {
-		var uid, tunnel string
-		if err = rows.Scan(&uid, &tunnel); err != nil {
-			return nil, err
-		}
-		out[uid] = append(out[uid], tunnel)
 	}
 	return out, rows.Err()
 }
